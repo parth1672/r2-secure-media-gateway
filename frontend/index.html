@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Media Demo - Secure Media Delivery</title>
+  <meta name="description"
+    content="Demo page for secure R2 media delivery using signed token cookies on a e-commerce platform." />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* Note: this deters casual right-click saving only. It does not and cannot
+       prevent downloading via browser DevTools Network tab for a technical user. */
+    img {
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+  </style>
+</head>
+
+<body class="bg-gray-950 text-gray-100 min-h-screen font-sans antialiased">
+
+  <div class="max-w-2xl mx-auto px-4 py-12">
+
+    <!-- Header -->
+    <div class="mb-10 text-center">
+      <h1 class="text-3xl font-bold tracking-tight text-white mb-2">Secure Media Demo</h1>
+      <p class="text-gray-400 text-sm">Upload an image to R2 and retrieve it via a short-lived signed token.</p>
+      <div id="token-status" class="mt-3 inline-flex items-center gap-2 text-xs text-gray-500">
+        <span id="token-dot" class="inline-block w-2 h-2 rounded-full bg-yellow-500"></span>
+        <span id="token-label">Fetching token…</span>
+      </div>
+    </div>
+
+    <!-- Upload Card -->
+    <div class="bg-gray-900 border border-gray-800 rounded-2xl p-6 mb-8 shadow-lg">
+      <label class="block text-sm font-medium text-gray-300 mb-3">Select an image to upload</label>
+      <div class="flex items-center gap-3">
+        <input id="file-input" type="file" accept="image/*" class="block w-full text-sm text-gray-400
+                 file:mr-4 file:py-2 file:px-4
+                 file:rounded-lg file:border-0
+                 file:text-sm file:font-semibold
+                 file:bg-indigo-600 file:text-white
+                 hover:file:bg-indigo-500 cursor-pointer" />
+        <button id="upload-btn" onclick="handleUpload()" class="flex-shrink-0 px-5 py-2 bg-indigo-600 hover:bg-indigo-500
+                 active:bg-indigo-700 text-white text-sm font-semibold
+                 rounded-lg transition-colors duration-150 disabled:opacity-40 disabled:cursor-not-allowed">
+          Upload
+        </button>
+      </div>
+      <p id="upload-error" class="mt-2 text-red-400 text-xs hidden"></p>
+    </div>
+
+    <!-- Hint banner: shown only after at least one upload -->
+    <div id="test-hint"
+      class="hidden mb-4 flex items-start gap-3 bg-indigo-950 border border-indigo-700 rounded-xl px-4 py-3 text-sm text-indigo-200">
+      <span class="text-indigo-400 text-lg leading-none mt-0.5">🔒</span>
+      <span>
+        <strong class="text-indigo-100">Test the protection:</strong>
+        Copy any URL below and try opening it in a new tab or incognito window —
+        you should see <code
+          class="bg-indigo-900 text-indigo-300 px-1 rounded text-xs">403 Direct access not permitted</code>,
+        confirming the file is not publicly accessible.
+      </span>
+    </div>
+
+    <!-- Uploaded Images List -->
+    <div id="image-list" class="space-y-4"></div>
+
+  </div>
+
+  <script>
+    // ─────────────────────────────────────────────
+    // Configuration
+    // ─────────────────────────────────────────────
+    const WORKER_BASE = 'https://media.example.com';
+    const TOKEN_URL = `${WORKER_BASE}/token`;
+    const UPLOAD_URL = `${WORKER_BASE}/upload`;
+    const REFRESH_MS = 60_000;       // 60 seconds
+    const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
+
+    // ─────────────────────────────────────────────
+    // In-memory state (cleared on page reload)
+    // ─────────────────────────────────────────────
+    const uploadedItems = []; // { key, url }
+
+    // ─────────────────────────────────────────────
+    // Token refresh logic
+    // ─────────────────────────────────────────────
+    let tokenIntervalId = null;
+
+    /**
+     * Calls the worker's /token endpoint to get (or rotate) the media_auth
+     * httpOnly cookie. Uses credentials: 'include' so cookies cross subdomains.
+     */
+    async function refreshToken() {
+      try {
+        const res = await fetch(TOKEN_URL, { credentials: 'include' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        setTokenStatus(true);
+      } catch (err) {
+        console.warn('[token] refresh failed:', err.message);
+        setTokenStatus(false);
+      }
+    }
+
+    /**
+     * Starts the 60-second token refresh interval.
+     * Safe to call multiple times – clears any existing interval first.
+     */
+    function startTokenRefresh() {
+      stopTokenRefresh();
+      tokenIntervalId = setInterval(refreshToken, REFRESH_MS);
+    }
+
+    /**
+     * Stops the token refresh interval (e.g. when the tab is hidden).
+     */
+    function stopTokenRefresh() {
+      if (tokenIntervalId !== null) {
+        clearInterval(tokenIntervalId);
+        tokenIntervalId = null;
+      }
+    }
+
+    // Page Visibility API – pause refreshes when tab is hidden to save requests
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        // Tab is no longer visible; stop polling
+        stopTokenRefresh();
+      } else {
+        // Tab is visible again; immediately get a fresh token, then resume interval
+        refreshToken();
+        startTokenRefresh();
+      }
+    });
+
+    // ─────────────────────────────────────────────
+    // Upload logic
+    // ─────────────────────────────────────────────
+
+    /**
+     * Uploads the selected file as a raw body (not FormData) to POST /upload.
+     * On success, appends the returned URL to the displayed list.
+     */
+    async function handleUpload() {
+      const fileInput = document.getElementById('file-input');
+      const errorEl = document.getElementById('upload-error');
+      const uploadBtn = document.getElementById('upload-btn');
+
+      errorEl.classList.add('hidden');
+
+      const file = fileInput.files[0];
+      if (!file) {
+        showError('Please select an image file first.');
+        return;
+      }
+
+      // Client-side size guard – gives instant feedback before any network request
+      if (file.size > MAX_FILE_SIZE) {
+        showError(`File too large. Maximum allowed size is 5 MB (your file is ${(file.size / 1024 / 1024).toFixed(2)} MB).`);
+        return;
+      }
+
+      uploadBtn.disabled = true;
+      uploadBtn.textContent = 'Uploading…';
+
+      try {
+        const res = await fetch(UPLOAD_URL, {
+          method: 'POST',
+          credentials: 'include',       // send the auth cookie cross-subdomain
+          headers: {
+            'X-File-Name': file.name,   // pass original filename in a header
+          },
+          body: file,                   // raw File object, not FormData
+        });
+
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || `HTTP ${res.status}`);
+        }
+
+        const data = await res.json(); // { key, url }
+        uploadedItems.push(data);
+        renderImageItem(data);
+
+        // Show the hint banner the first time an image is uploaded
+        document.getElementById('test-hint').classList.remove('hidden');
+
+        // Reset file input
+        fileInput.value = '';
+      } catch (err) {
+        showError(`Upload failed: ${err.message}`);
+      } finally {
+        uploadBtn.disabled = false;
+        uploadBtn.textContent = 'Upload';
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    // UI helpers
+    // ─────────────────────────────────────────────
+
+    function showError(msg) {
+      const el = document.getElementById('upload-error');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    }
+
+    function setTokenStatus(ok) {
+      const dot = document.getElementById('token-dot');
+      const label = document.getElementById('token-label');
+      if (ok) {
+        dot.className = 'inline-block w-2 h-2 rounded-full bg-green-500';
+        label.textContent = 'Token active';
+      } else {
+        dot.className = 'inline-block w-2 h-2 rounded-full bg-red-500';
+        label.textContent = 'Token error – check console';
+      }
+    }
+
+    /**
+     * Renders a single uploaded image entry into #image-list.
+     * Anti-casual-download attributes are applied to each <img>:
+     *   - oncontextmenu="return false"  → disables right-click context menu
+     *   - draggable="false"             → prevents drag-to-download
+     *   - CSS user-select/user-drag     → applied globally above in <style>
+     *
+     * Note: this deters casual right-click saving only. It does not and cannot
+     * prevent downloading via browser DevTools Network tab for a technical user.
+     */
+    function renderImageItem({ key, url }) {
+      const list = document.getElementById('image-list');
+
+      const card = document.createElement('div');
+      card.className = 'bg-gray-900 border border-gray-800 rounded-2xl p-4 flex gap-4 items-start shadow';
+
+      // Thumbnail – with anti-casual-download attributes
+      const thumb = document.createElement('img');
+      thumb.src = url;
+      thumb.alt = key;
+      thumb.className = 'w-24 h-24 object-cover rounded-xl flex-shrink-0 bg-gray-800';
+      thumb.setAttribute('oncontextmenu', 'return false'); // disable right-click menu
+      thumb.setAttribute('draggable', 'false');            // disable drag
+
+      // Right-side info
+      const info = document.createElement('div');
+      info.className = 'flex-1 min-w-0';
+
+      const keyLabel = document.createElement('p');
+      keyLabel.className = 'text-xs text-gray-500 mb-1 truncate';
+      keyLabel.textContent = key;
+
+      const urlRow = document.createElement('div');
+      urlRow.className = 'flex items-center gap-2';
+
+      const urlInput = document.createElement('input');
+      urlInput.type = 'text';
+      urlInput.readOnly = true;
+      urlInput.value = url;
+      urlInput.className = 'flex-1 bg-gray-800 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-300 font-mono truncate';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.textContent = 'Copy URL';
+      copyBtn.className = 'flex-shrink-0 px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-xs text-white font-medium rounded-lg transition-colors duration-150';
+      copyBtn.onclick = () => {
+        navigator.clipboard.writeText(url).then(() => {
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => { copyBtn.textContent = 'Copy URL'; }, 2000);
+        });
+      };
+
+      urlRow.appendChild(urlInput);
+      urlRow.appendChild(copyBtn);
+
+      info.appendChild(keyLabel);
+      info.appendChild(urlRow);
+
+      card.appendChild(thumb);
+      card.appendChild(info);
+
+      list.prepend(card); // newest on top
+    }
+
+    // ─────────────────────────────────────────────
+    // Initialise on page load
+    // ─────────────────────────────────────────────
+    (async () => {
+      // Immediately fetch the first token so the cookie is set before any upload
+      await refreshToken();
+      // Start the 60-second rotation interval
+      startTokenRefresh();
+    })();
+  </script>
+
+</body>
+
+</html>

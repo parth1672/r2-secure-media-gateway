@@ -1,0 +1,32 @@
+name               = "media-worker"
+main               = "index.js"
+compatibility_date = "2025-06-01"
+
+# ── Custom Domain Routing ─────────────────────────────────────────────────────
+# Routes all traffic on media.example.com to this worker.
+# example.com must already exist as a zone in your Cloudflare account.
+# After deploying, Cloudflare will automatically create the DNS record.
+routes = [
+  { pattern = "media.example.com/*", zone_name = "example.com" }
+]
+
+# ── R2 Bucket Binding ────────────────────────────────────────────────────────
+# Binds the private R2 bucket to env.MEDIA_BUCKET inside the Worker.
+# Create the bucket first with:
+#   wrangler r2 bucket create media-bucket
+[[r2_buckets]]
+binding    = "MEDIA_BUCKET"
+bucket_name = "media-bucket"
+
+# ── Secret: TOKEN_SECRET ─────────────────────────────────────────────────────
+# DO NOT hardcode TOKEN_SECRET here.
+#
+# For deployed environments, set it once with:
+#   wrangler secret put TOKEN_SECRET
+# Cloudflare will encrypt and store it; it will be available as env.TOKEN_SECRET
+# inside the Worker at runtime.
+#
+# For local `wrangler dev` testing, create a file named .dev.vars in this
+# directory (never commit it to version control!) with the following content:
+#   TOKEN_SECRET=some-local-test-secret-value
+# wrangler dev reads .dev.vars automatically and exposes them as env bindings.
